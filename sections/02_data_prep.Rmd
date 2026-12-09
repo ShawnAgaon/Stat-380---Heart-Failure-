@@ -18,6 +18,8 @@ heart$RestingECG     <- as.factor(heart$RestingECG)
 heart$ExerciseAngina <- as.factor(heart$ExerciseAngina)
 heart$ST_Slope       <- as.factor(heart$ST_Slope)
 
+
+
 # Cholesterol = 0 and RestingBP = 0 are physically impossible -> treat as missing
 sum(heart$Cholesterol == 0)
 sum(heart$RestingBP == 0)
@@ -37,12 +39,23 @@ train <- heart[train_idx, ]
 test  <- heart[-train_idx, ]
 
 # Impute with TRAINING medians only (avoids leaking test information)
-chol_med <- median(train$Cholesterol, na.rm = TRUE)
-bp_med   <- median(train$RestingBP,   na.rm = TRUE)
-train$Cholesterol[is.na(train$Cholesterol)] <- chol_med
-test$Cholesterol[is.na(test$Cholesterol)]   <- chol_med
-train$RestingBP[is.na(train$RestingBP)]     <- bp_med
-test$RestingBP[is.na(test$RestingBP)]       <- bp_med
+#chol_med <- median(train$Cholesterol, na.rm = TRUE)
+#bp_med   <- median(train$RestingBP,   na.rm = TRUE)
+#train$Cholesterol[is.na(train$Cholesterol)] <- chol_med
+#test$Cholesterol[is.na(test$Cholesterol)]   <- chol_med
+#train$RestingBP[is.na(train$RestingBP)]     <- bp_med
+#test$RestingBP[is.na(test$RestingBP)]       <- bp_med
+
+library(recipes)
+
+imp_recipe <- recipe(HeartDisease ~ ., data = train) %>%
+  step_impute_knn(Cholesterol, RestingBP, neighbors = 5) %>%
+  prep(training = train)
+
+train <- as.data.frame(bake(imp_recipe, new_data = NULL))
+test  <- as.data.frame(bake(imp_recipe, new_data = test))
+heart <- rbind(train, test)
+heart$HeartDisease <- as.integer(as.character(heart$HeartDisease))
 
 # Classification models need a factor response; "1" = heart disease
 train$HeartDisease <- factor(train$HeartDisease, levels = c(0, 1))

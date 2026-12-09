@@ -8,22 +8,27 @@
 
 ```{r pca-dummies}
 library(fastDummies)
+
+heart_ord <- heart
+heart_ord$ST_Slope <- as.numeric(factor(heart_ord$ST_Slope,
+                                        levels = c("Up", "Flat", "Down"),
+                                        ordered = TRUE))
 dummy_heart <- dummy_cols(
-  heart,
-  select_columns = c("Sex", "ChestPainType", "RestingECG", "FastingBS", "ExerciseAngina", "ST_Slope"),
+  heart_ord,
+  select_columns = c("Sex", "ChestPainType", "RestingECG", "FastingBS", "ExerciseAngina"),
   remove_first_dummy = TRUE,
   remove_selected_columns = TRUE
 )
 
-dummy_heart$Cholesterol[dummy_heart$Cholesterol == 0] <- NA
-dummy_heart$RestingBP[dummy_heart$RestingBP == 0]     <- NA
+#dummy_heart$Cholesterol[dummy_heart$Cholesterol == 0] <- NA
+#dummy_heart$RestingBP[dummy_heart$RestingBP == 0]     <- NA
 
 
-chol_med <- median(dummy_heart$Cholesterol, na.rm = TRUE)
-bp_med   <- median(dummy_heart$RestingBP,   na.rm = TRUE)
+#chol_med <- median(dummy_heart$Cholesterol, na.rm = TRUE)
+#bp_med   <- median(dummy_heart$RestingBP,   na.rm = TRUE)
 
-dummy_heart$Cholesterol[is.na(dummy_heart$Cholesterol)] <- chol_med
-dummy_heart$RestingBP[is.na(dummy_heart$RestingBP)]     <- bp_med
+#dummy_heart$Cholesterol[is.na(dummy_heart$Cholesterol)] <- chol_med
+#dummy_heart$RestingBP[is.na(dummy_heart$RestingBP)]     <- bp_med
 
 
 scaled_predictors <- scale(dummy_heart[, colnames(dummy_heart) != "HeartDisease"])
@@ -69,7 +74,7 @@ pairs(~ Age + RestingBP + Cholesterol + MaxHR + Oldpeak,
 
 
 ```{r pca-kmeans-fit}
-k <- 3
+k <- 6
 set.seed(380)
 km <- kmeans(scaled_predictors, centers = k, nstart = 25)
 
@@ -134,4 +139,37 @@ ggplot(pca_disease_df, aes(x = PC1, y = PC2, color = HeartDisease)) +
   ) +
   theme_minimal()
 ```
+```{r}
+# 1. Cross-tabulate Cluster vs. HeartDisease (0 = No Disease, 1 = Heart Disease)
+ct <- table(Cluster = km$cluster, HeartDisease = dummy_heart$HeartDisease)
+ct
+
+# 2. Proportion (row percentages) of HeartDisease inside each cluster
+prop_disease <- round(prop.table(ct, margin = 1) * 100, 1)
+prop_disease
+
+# 3. Chi-square test of independence (checks if cluster membership is significantly linked to HeartDisease)
+chisq.test(ct)
+
+# 4. Summary table combining counts and % HeartDisease per cluster
+cluster_summary <- data.frame(
+  Cluster        = rownames(ct),
+  Total_Patients = rowSums(ct),
+  No_Disease     = ct[, "0"],
+  Heart_Disease  = ct[, "1"],
+  Pct_Disease    = prop_disease[, "1"]
+)
+cluster_summary
+```
+```{r}
+# 1. Proportion of variance in HeartDisease explained by cluster membership (Eta-squared / R^2)
+r2_disease <- summary(lm(dummy_heart$HeartDisease ~ factor(km$cluster)))$r.squared
+cat("Variance in HeartDisease explained by clusters (R^2):", round(r2_disease * 100, 2), "%\n")
+
+# 2. Overall Cluster Purity (how often the majority class in each cluster matches true HeartDisease)
+ct <- table(Cluster = km$cluster, HeartDisease = dummy_heart$HeartDisease)
+purity <- sum(apply(ct, 1, max)) / sum(ct)
+cat("Overall Cluster Purity:", round(purity * 100, 2), "%\n")
+```
+Compared to Original without Ordinal St_Slope the R^2 value was 49% and Purity was 85.19%
 
