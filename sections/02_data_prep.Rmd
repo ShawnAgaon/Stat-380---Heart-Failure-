@@ -37,6 +37,7 @@ train_idx  <- c(sample(no_disease, round(0.8 * length(no_disease))),
                 sample(disease,    round(0.8 * length(disease))))
 train <- heart[train_idx, ]
 test  <- heart[-train_idx, ]
+train_raw <- train
 
 # Impute with TRAINING medians only (avoids leaking test information)
 #chol_med <- median(train$Cholesterol, na.rm = TRUE)
