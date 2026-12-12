@@ -14,6 +14,7 @@ classify patients using the same training and testing sets as the SVM.
 library(caret)
 library(pROC)
 library(ggplot2)
+library(recipes)
 ```
 
 ```{r log-fit}
@@ -32,14 +33,25 @@ summary(log_model)
 # Convert coefficients from log-odds to odds ratios
 odds_ratios <- exp(coef(log_model))
 
-# Display odds ratios
-odds_ratios
+# Calculate 95% Wald confidence intervals
+odds_ci <- exp(confint.default(log_model))
+
+# Display odds ratios, confidence intervals, and p-values
+log_effects <- data.frame(
+  Odds_Ratio = round(odds_ratios, 3),
+  Lower_95 = round(odds_ci[, 1], 3),
+  Upper_95 = round(odds_ci[, 2], 3),
+  P_Value = summary(log_model)$coefficients[, 4]
+)
+
+log_effects
 ```
 
 The odds ratios help interpret how each predictor relates to the odds of
 heart disease. An odds ratio greater than 1 indicates higher odds, while
 an odds ratio below 1 indicates lower odds, holding other predictors
-constant.
+constant. Confidence intervals and p-values provide additional information
+about the uncertainty and statistical significance of these associations.
 
 ```{r log-final}
 # Predict probabilities on the testing set
@@ -101,6 +113,142 @@ ggroc(log_roc, legacy.axes = TRUE, linewidth = 1) +
     title = "Logistic Regression ROC Curve (Test Set)",
     x = "1 - Specificity",
     y = "Sensitivity"
+  ) +
+  theme_minimal()
+```
+
+### Classification Threshold Analysis
+
+Given the importance of correctly identifying patients with heart disease,
+we investigate whether adjusting the classification threshold can improve
+sensitivity while maintaining reasonable specificity.
+
+We use 10-fold cross-validation on the training data to select a
+classification threshold, without using the testing data in this decision.
+
+```{r log-threshold-cv}
+# Create stratified cross-validation folds
+set.seed(380)
+
+cv_train <- train_raw
+cv_train$HeartDisease <- factor(cv_train$HeartDisease,
+                               levels = c(0, 1))
+
+folds <- createFolds(cv_train$HeartDisease, k = 10)
+
+# Store cross-validated predicted probabilities
+log_cv_prob <- rep(NA_real_, nrow(cv_train))
+
+for (i in seq_along(folds)) {
+
+  # Separate training and validation observations
+  fold_train <- cv_train[-folds[[i]], ]
+  fold_valid <- cv_train[folds[[i]], ]
+
+  # Fit imputation using only the training fold
+  fold_recipe <- recipe(HeartDisease ~ ., data = fold_train) %>%
+    step_impute_knn(Cholesterol, RestingBP, neighbors = 5) %>%
+    prep(training = fold_train)
+
+  fold_train <- as.data.frame(
+    bake(fold_recipe, new_data = fold_train)
+  )
+
+  fold_valid <- as.data.frame(
+    bake(fold_recipe, new_data = fold_valid)
+  )
+
+  # Fit logistic regression
+  fold_model <- glm(
+    HeartDisease ~ .,
+    data = fold_train,
+    family = binomial
+  )
+
+  # Predict probabilities for the validation fold
+  log_cv_prob[folds[[i]]] <- predict(
+    fold_model,
+    newdata = fold_valid,
+    type = "response"
+  )
+}
+```
+
+```{r log-threshold-selection}
+# Function to calculate performance at a given threshold
+threshold_metrics <- function(prob, actual, threshold) {
+
+  actual <- as.character(actual) == "1"
+  pred <- prob >= threshold
+
+  data.frame(
+    Threshold = threshold,
+    Accuracy = mean(pred == actual),
+    Sensitivity = mean(pred[actual]),
+    Specificity = mean(!pred[!actual]),
+    False_Negatives = sum(!pred & actual),
+    False_Positives = sum(pred & !actual)
+  )
+}
+
+# Evaluate candidate thresholds on cross-validation predictions
+thresholds <- seq(0, 1, by = 0.01)
+
+log_threshold_cv <- do.call(
+  rbind,
+  lapply(thresholds, function(t) {
+    threshold_metrics(log_cv_prob, cv_train$HeartDisease, t)
+  })
+)
+
+# Select the threshold with the highest specificity
+# while maintaining at least 90% validation sensitivity
+eligible <- subset(log_threshold_cv, Sensitivity >= 0.90)
+
+eligible <- eligible[
+  order(-eligible$Specificity, -eligible$Threshold),
+]
+
+best_threshold <- eligible$Threshold[1]
+
+# Display selected threshold and its validation performance
+head(eligible, 1)
+```
+
+```{r log-threshold-test}
+# Compare original and selected thresholds on the test set
+log_threshold_results <- rbind(
+  threshold_metrics(log_prob, log_actual, 0.50),
+  threshold_metrics(log_prob, log_actual, best_threshold)
+)
+
+rownames(log_threshold_results) <- c(
+  "Original Threshold",
+  "Selected Threshold"
+)
+
+round(log_threshold_results, 3)
+```
+
+```{r log-threshold-plot, fig.height=4, fig.width=6}
+# Visualize the sensitivity-specificity trade-off
+ggplot(log_threshold_cv, aes(x = Threshold)) +
+  geom_line(aes(y = Sensitivity, colour = "Sensitivity"),
+            linewidth = 1) +
+  geom_line(aes(y = Specificity, colour = "Specificity"),
+            linewidth = 1) +
+  geom_vline(xintercept = best_threshold, linetype = "dashed") +
+  geom_hline(yintercept = 0.90, linetype = "dotted") +
+  scale_colour_manual(values = c(
+    "Sensitivity" = "firebrick",
+    "Specificity" = "steelblue"
+  )) +
+  labs(
+    title = "Classification Threshold Analysis",
+    subtitle = "10-fold cross-validation on training data",
+    x = "Classification Threshold",
+    y = "Performance",
+    colour = NULL
   ) +
   theme_minimal()
 ```
