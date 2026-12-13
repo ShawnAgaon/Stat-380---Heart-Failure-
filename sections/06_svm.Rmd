@@ -8,6 +8,11 @@ misclassified training points are penalized, and `gamma` controls how flexible
 the radial boundary is. Predictors are standardized automatically
 (`scale = TRUE`), which matters because SVMs are distance-based.
 
+To match the logistic regression analysis, missing cholesterol and resting
+blood pressure values are imputed separately within each cross-validation fold.
+The KNN imputation is fit on that fold's training portion only, so the held-out
+fold never influences the imputed values used to choose `cost` and `gamma`.
+
 ```{r svm-setup}
 # Load packages needed for SVM modeling and evaluation
 library(e1071)
@@ -23,27 +28,61 @@ train_svm$HeartDisease <- as.factor(train_svm$HeartDisease)
 test_svm$HeartDisease <- as.factor(test_svm$HeartDisease)
 ```
 
-```{r svm-tune-linear}
+```{r svm-cv-folds}
+# Stratified 10-fold cross-validation on the raw (un-imputed) training data
 set.seed(380)
-tune_linear <- tune(svm, HeartDisease ~ ., data = train_svm, kernel = "linear",
-                    ranges = list(cost = c(0.01, 0.1, 1, 10)),
-                    tunecontrol = tune.control(cross = 10))
-summary(tune_linear)
+svm_cv_train <- train_raw
+svm_cv_train$HeartDisease <- factor(svm_cv_train$HeartDisease, levels = c(0, 1))
+svm_folds <- createFolds(svm_cv_train$HeartDisease, k = 10)
+
+# Impute each fold using only that fold's training portion
+impute_fold <- function(idx) {
+  fold_train <- svm_cv_train[-idx, ]
+  fold_valid <- svm_cv_train[idx, ]
+
+  fold_recipe <- recipe(HeartDisease ~ ., data = fold_train) %>%
+    step_impute_knn(Cholesterol, RestingBP, neighbors = 5) %>%
+    prep(training = fold_train)
+
+  list(train = as.data.frame(bake(fold_recipe, new_data = fold_train)),
+       valid = as.data.frame(bake(fold_recipe, new_data = fold_valid)))
+}
+svm_fold_data <- lapply(svm_folds, impute_fold)
+
+# Average misclassification rate across the 10 folds for one setting
+# (the linear kernel ignores gamma)
+svm_cv_error <- function(kernel, cost, gamma = 1) {
+  fold_errors <- sapply(svm_fold_data, function(f) {
+    fit <- svm(HeartDisease ~ ., data = f$train, kernel = kernel,
+               cost = cost, gamma = gamma, scale = TRUE)
+    mean(predict(fit, f$valid) != f$valid$HeartDisease)
+  })
+  mean(fold_errors)
+}
+```
+
+```{r svm-tune-linear}
+linear_grid <- data.frame(cost = c(0.01, 0.1, 1, 10))
+linear_grid$error <- sapply(linear_grid$cost,
+                            function(c) svm_cv_error("linear", c))
+linear_grid
+
+best_linear <- linear_grid[which.min(linear_grid$error), ]
+best_linear
 ```
 
 ```{r svm-tune-radial}
-set.seed(380)
-tune_radial <- tune(svm, HeartDisease ~ ., data = train_svm, kernel = "radial",
-                    ranges = list(cost  = c(0.1, 1, 10, 100),
-                                  gamma = c(0.001, 0.01, 0.05, 0.1, 0.5)),
-                    tunecontrol = tune.control(cross = 10))
-tune_radial$best.parameters
-tune_radial$best.performance   # CV error rate
+radial_grid <- expand.grid(cost  = c(0.1, 1, 10, 100),
+                           gamma = c(0.001, 0.01, 0.05, 0.1, 0.5))
+radial_grid$error <- mapply(function(c, g) svm_cv_error("radial", c, g),
+                            radial_grid$cost, radial_grid$gamma)
+
+best_radial <- radial_grid[which.min(radial_grid$error), ]
+best_radial
 ```
 
 ```{r svm-tune-plot, fig.height=3.5}
-ggplot(tune_radial$performances,
-       aes(factor(gamma), factor(cost), fill = error)) +
+ggplot(radial_grid, aes(factor(gamma), factor(cost), fill = error)) +
   geom_tile() +
   geom_text(aes(label = round(error, 3)), size = 3) +
   scale_fill_gradient(low = "white", high = "firebrick") +
@@ -55,11 +94,10 @@ ggplot(tune_radial$performances,
 ```{r svm-cv-compare}
 data.frame(
   kernel   = c("linear", "radial"),
-  best     = c(paste("cost =", tune_linear$best.parameters$cost),
-               paste("cost =", tune_radial$best.parameters$cost,
-                     ", gamma =", tune_radial$best.parameters$gamma)),
-  CV_error = round(c(tune_linear$best.performance,
-                     tune_radial$best.performance), 3)
+  best     = c(paste("cost =", best_linear$cost),
+               paste("cost =", best_radial$cost,
+                     ", gamma =", best_radial$gamma)),
+  CV_error = round(c(best_linear$error, best_radial$error), 3)
 )
 ```
 
@@ -68,12 +106,12 @@ Next we refit both tuned models on the full training set with
 
 ```{r svm-final}
 svm_linear <- svm(HeartDisease ~ ., data = train_svm, kernel = "linear",
-                  cost = tune_linear$best.parameters$cost,
+                  cost = best_linear$cost,
                   scale = TRUE, probability = TRUE)
 
 svm_radial <- svm(HeartDisease ~ ., data = train_svm, kernel = "radial",
-                  cost  = tune_radial$best.parameters$cost,
-                  gamma = tune_radial$best.parameters$gamma,
+                  cost  = best_radial$cost,
+                  gamma = best_radial$gamma,
                   scale = TRUE, probability = TRUE)
 
 svm_eval <- function(model, name) {
@@ -89,6 +127,17 @@ res_linear <- svm_eval(svm_linear, "SVM (linear)")
 res_radial <- svm_eval(svm_radial, "SVM (radial)")
 
 res_radial$cm$table   # Confusion matrix: rows = predicted, columns = actual
+```
+
+```{r svm-weights}
+# Coefficients (weights) of the linear SVM, on the scaled predictors.
+# e1071 points the decision value toward the first class ("0"),
+# so flip the sign: positive = pushes toward heart disease.
+svm_w <- -drop(t(svm_linear$coefs) %*% svm_linear$SV)
+round(sort(svm_w, decreasing = TRUE), 2)
+
+# Number of support vectors (patients that define the boundary)
+svm_linear$tot.nSV
 ```
 
 ```{r svm-results}
@@ -129,16 +178,35 @@ svm_test_probs <- data.frame(actual = test_svm$HeartDisease,
                              svm_radial = res_radial$prob)
 ```
 
-**SVM interpretation:** both SVMs clearly beat the baseline, with 88.6% test
-accuracy versus 55.4%. Sensitivity is 0.89, so they catch about 9 of every 10
-heart disease cases; specificity is 0.88 and AUC is 0.93. In cross-validation
-the linear kernel did slightly better than the radial one (12.9% vs. 13.2%
-error), and on the test set the two give identical results. Tuning also picked
-the smallest gamma (0.001) for the radial kernel, which makes its boundary
-nearly straight. In other words, the flexible kernel gains nothing here,
-which suggests the relationship between the predictors and heart disease is
-close to linear. That supports using the more interpretable logistic
-regression. Unlike
-logistic regression, an SVM gives no coefficients or odds ratios, so it tells
-us how well heart disease *can* be predicted but not *which* variables drive
-the prediction.
+**SVM interpretation:** both SVMs clearly beat the
+`r round(100 * mean(test_svm$HeartDisease == "1"), 1)`% baseline. The linear
+SVM (cost = `r best_linear$cost`) reached
+`r round(100 * res_linear$cm$overall["Accuracy"], 1)`% test accuracy, with
+sensitivity `r round(res_linear$cm$byClass["Sensitivity"], 3)` (it caught
+`r res_linear$cm$table["1", "1"]` of the `r sum(test_svm$HeartDisease == "1")`
+heart disease cases), specificity
+`r round(res_linear$cm$byClass["Specificity"], 3)` and AUC
+`r round(as.numeric(auc(res_linear$roc)), 3)`.
+
+The radial SVM (cost = `r best_radial$cost`, gamma = `r best_radial$gamma`)
+had a slightly lower cross-validation error
+(`r round(100 * best_radial$error, 1)`% vs.
+`r round(100 * best_linear$error, 1)`% for the linear kernel), but it did
+worse on the test set: `r round(100 * res_radial$cm$overall["Accuracy"], 1)`%
+accuracy, sensitivity `r round(res_radial$cm$byClass["Sensitivity"], 3)` and
+AUC `r round(as.numeric(auc(res_radial$roc)), 3)`, missing
+`r res_radial$cm$table["0", "1"]` heart disease cases compared with
+`r res_linear$cm$table["0", "1"]` for the linear kernel. The small
+cross-validation advantage did not carry over to new patients, so the extra
+flexibility of a curved boundary did not improve predictions. This suggests
+the relationship between the predictors and heart disease is close to linear,
+which supports using the more interpretable logistic regression. Because the
+linear SVM performed better on the test set, it is the SVM carried forward to
+the model comparison.
+
+The linear SVM's largest weights fall on ST slope, chest pain type, exercise
+angina, fasting blood sugar and sex, the same predictors that are significant
+in logistic regression, while cholesterol's weight is near zero. Unlike
+logistic regression, these weights cannot be read as odds ratios, so the SVM
+tells us how well heart disease *can* be predicted and which variables matter
+most, but not by how much each one changes the odds.
